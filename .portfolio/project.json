@@ -1,0 +1,26 @@
+{
+  "title": "OASA Bus Arrivals",
+  "tagline": "Live Athens bus and trolley arrivals on a Stream Deck key.",
+  "description": "An Elgato Stream Deck plugin that reads OASA Telematics and shows real-time arrival countdowns, scheduled departures and custom line colours. Double-tap a key to cycle through several stops.",
+  "type": "Plugin",
+  "status": "live",
+  "year": 2026,
+  "role": "Solo developer",
+  "tags": [
+    "TypeScript",
+    "Elgato Stream Deck",
+    "OASA Telematics"
+  ],
+  "highlights": [
+    "Live countdown to next arrival",
+    "Support for multiple stops per key",
+    "Automatic route color matching"
+  ],
+  "links": [
+    {
+      "label": "Plugin releases",
+      "url": "https://github.com/MikeTsak/oasa-Stream-Deck/releases"
+    }
+  ],
+  "cover": "cover.webp"
+}

@@ -1,6 +1,6 @@
 {
     "name": "com.miketsakgr.oasa-bus",
-    "version": "0.1.0",
+    "version": "0.2.0",
     "description": "Stream Deck plugin for live OASA bus arrivals in Athens.",
     "author": "MikeTsak",
     "scripts": {

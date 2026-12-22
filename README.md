@@ -88,17 +88,17 @@ Make your favorite buses stand out with custom colors and labels:
   ```
 
 ### 4. Testing Mode (Mock Data)
-Check the **Mock Data** box to preview animations and custom colors even when no buses are running late at night.
+Check the **Mock Data** box to preview the key without waiting for real buses. Double-tap to move through normal arrivals, quiet hours and stale data.
 
 ---
 
 ## ✨ Key Highlights
 
 - 🕒 **Always Accurate**: Automatically polls every 90 seconds (1:30 min) in the background with zero screen flickering.
-- 🌙 **Quiet Hours**: When no bus is due for a while (e.g. overnight), the key shows `NEXT 05:00` and pauses polling until about 3 minutes before that departure. Hold for 5s to refresh anyway.
+- 🌙 **Quiet Hours**: When no bus is due for a while (e.g. overnight), the key shows the next departure in large type and pauses polling until about 3 minutes before it. Hold for 5s to refresh anyway.
 - 📅 **Scheduled Departures Fallback**: If a bus hasn't started its route yet, the widget automatically displays upcoming scheduled terminal departures.
 - 🔋 **OLED-Optimized**: Crisp, high-contrast dark design tailored for Elgato Stream Deck displays.
-- 🟢 **Live Status Indicator**: A subtle timestamp and live indicator on the bottom tells you exactly when data was updated.
+- 🟢 **Live Status Indicator**: A green dot means the arrivals are live. If OASA stops responding, the last arrivals stay on screen, dimmed and marked `STALE` with the time of the last update.
 
 ---
 

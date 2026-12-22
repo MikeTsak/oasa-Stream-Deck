@@ -65,6 +65,8 @@ export class BusArrival extends SingletonAction<BusSettings> {
 	private fetchCounter = 0;
 	/** Consecutive failed fetches per action. */
 	private failures: Map<string, number> = new Map();
+	/** Actions whose background refresh is taking a while. */
+	private slowRefresh: Set<string> = new Set();
 
 	private getActiveStopCode(settings: BusSettings, index: number): string | undefined {
 		const stops = [settings.stopCode, settings.stopCode2, settings.stopCode3, settings.stopCode4, settings.stopCode5];
@@ -328,6 +330,7 @@ export class BusArrival extends SingletonAction<BusSettings> {
 	}
 
 	private stopLoadingAnimation(actionId: string) {
+		this.slowRefresh.delete(actionId);
 		const timer = this.loadingDelayTimeout.get(actionId);
 		if (timer) {
 			clearTimeout(timer);
@@ -353,9 +356,13 @@ export class BusArrival extends SingletonAction<BusSettings> {
 			// Initial load or user action: show loading indicator immediately
 			this.startLoadingAnimation(actionObj);
 		} else {
-			// Background polling: keep previous display and only show loader if API hangs (>2000ms)
+			// Background polling: keep previous display and only mark it as updating if API hangs (>2000ms)
 			const timer = setTimeout(() => {
-				this.startLoadingAnimation(actionObj);
+				this.slowRefresh.add(actionObj.id);
+				if (!actionObj.isKey() || this.isAnimating.get(actionObj.id)) return;
+				const page = this.currentPage.get(actionObj.id) || 0;
+				const svg = this.generateLedSVG(existingData, page, page, 0, settings.lineConfigs, settings.busColor1, settings.busColor2, actionObj.id);
+				actionObj.setImage(`data:image/svg+xml;charset=utf8,${encodeURIComponent(svg)}`).catch(() => {});
 			}, 2000);
 			this.loadingDelayTimeout.set(actionObj.id, timer);
 		}
@@ -374,9 +381,10 @@ export class BusArrival extends SingletonAction<BusSettings> {
 				];
 			} else if (activeIndex === 1) {
 				data = [
-					{ lineId: "040", etaMinutes: "2", destination: "ΠΕΙΡΑΙΑΣ - ΣΥΝΤΑΓΜΑ", routeCode: "111", scheduledTerminalDepartures: ["01:50", "02:20"] },
-					{ lineId: "049", etaMinutes: "10", destination: "ΠΕΙΡΑΙΑΣ - ΟΜΟΝΟΙΑ", routeCode: "222", scheduledTerminalDepartures: ["02:00", "02:35"] }
+					{ lineId: "040", etaMinutes: null, destination: "ΠΕΙΡΑΙΑΣ - ΣΥΝΤΑΓΜΑ", routeCode: "111", scheduledTerminalDepartures: ["05:00", "05:20"] },
+					{ lineId: "049", etaMinutes: null, destination: "ΠΕΙΡΑΙΑΣ - ΟΜΟΝΟΙΑ", routeCode: "222", scheduledTerminalDepartures: ["05:30", "06:00"] }
 				];
+				quiet = { until: Date.now() + 60 * 60 * 1000, next: "05:00" }; // Preview of quiet hours
 			} else {
 				data = [
 					{ lineId: "X95", etaMinutes: "15", destination: "ΣΥΝΤΑΓΜΑ - ΑΕΡΟΔΡΟΜΙΟ", routeCode: "333", scheduledTerminalDepartures: ["02:10", "02:50"] }
@@ -518,6 +526,8 @@ export class BusArrival extends SingletonAction<BusSettings> {
 		} else {
 			this.failures.delete(actionObj.id);
 			if (data.length > 0) this.lastFetchTime.set(actionObj.id, Date.now());
+			// Mock stop 3 previews the stale look
+			if (settings.dummyData && this.activeStopIndex.get(actionObj.id) === 2) this.failures.set(actionObj.id, 1);
 		}
 		this.lastData.set(actionObj.id, data);
 		const page = this.currentPage.get(actionObj.id) || 0;
@@ -643,7 +653,7 @@ export class BusArrival extends SingletonAction<BusSettings> {
 			</circle>
 		`;
 		// Label
-		svg += `<text x="72" y="108" font-family="Inter,Roboto,sans-serif" font-size="8" font-weight="700" fill="#374151" text-anchor="middle" letter-spacing="2.5">LOADING</text>`;
+		svg += `<text x="72" y="116" font-family="Inter,Roboto,sans-serif" font-size="12" font-weight="700" fill="#9CA3AF" text-anchor="middle" letter-spacing="2">LOADING</text>`;
 
 		svg += `</svg>`;
 		return svg;
@@ -654,6 +664,7 @@ export class BusArrival extends SingletonAction<BusSettings> {
 		let svg = `<svg width="${W}" height="${H}" xmlns="http://www.w3.org/2000/svg">`;
 		svg += `<rect width="${W}" height="${H}" fill="#000000" />`;
 
+		svg += `<g transform="translate(0,-16)">`;
 		// Error glow circle
 		svg += `<circle cx="72" cy="54" r="28" fill="#450a0a" opacity="0.35" />`;
 		// Warning icon — outlined triangle
@@ -664,8 +675,10 @@ export class BusArrival extends SingletonAction<BusSettings> {
 			<circle cx="72" cy="69" r="2" fill="#EF4444" />
 		`;
 
+		svg += `</g>`;
+
 		// Error title
-		svg += `<text x="72" y="96" font-family="Inter,Roboto,sans-serif" font-size="9" font-weight="800" fill="#EF4444" text-anchor="middle" letter-spacing="1">ΣΦΑΛΜΑ OASA</text>`;
+		svg += `<text x="72" y="82" font-family="Inter,Roboto,sans-serif" font-size="13" font-weight="800" fill="#F87171" text-anchor="middle">ΣΦΑΛΜΑ OASA</text>`;
 
 		// Error details (word-wrapped)
 		const words = errorMessage.split(' ');
@@ -673,15 +686,15 @@ export class BusArrival extends SingletonAction<BusSettings> {
 		const line1 = words.slice(0, half).join(' ');
 		const line2 = words.slice(half).join(' ');
 		if (line2.length > 0) {
-			svg += `<text x="72" y="112" font-family="Inter,Roboto,sans-serif" font-size="7" font-weight="500" fill="#6B7280" text-anchor="middle">${line1}</text>`;
-			svg += `<text x="72" y="122" font-family="Inter,Roboto,sans-serif" font-size="7" font-weight="500" fill="#6B7280" text-anchor="middle">${line2}</text>`;
+			svg += `<text x="72" y="99" font-family="Inter,Roboto,sans-serif" font-size="11" font-weight="500" fill="#D1D5DB" text-anchor="middle">${line1}</text>`;
+			svg += `<text x="72" y="112" font-family="Inter,Roboto,sans-serif" font-size="11" font-weight="500" fill="#D1D5DB" text-anchor="middle">${line2}</text>`;
 		} else {
-			svg += `<text x="72" y="112" font-family="Inter,Roboto,sans-serif" font-size="7" font-weight="500" fill="#6B7280" text-anchor="middle">${line1}</text>`;
+			svg += `<text x="72" y="99" font-family="Inter,Roboto,sans-serif" font-size="11" font-weight="500" fill="#D1D5DB" text-anchor="middle">${line1}</text>`;
 		}
 
 		// Pulsing retry hint
 		svg += `
-			<text x="72" y="137" font-family="Inter,Roboto,sans-serif" font-size="7" font-weight="600" fill="#374151" text-anchor="middle" letter-spacing="1">
+			<text x="72" y="134" font-family="Inter,Roboto,sans-serif" font-size="10" font-weight="600" fill="#9CA3AF" text-anchor="middle">
 				HOLD 5s TO RETRY
 				<animate attributeName="opacity" values="1;0.3;1" dur="2.5s" repeatCount="indefinite" />
 			</text>
@@ -727,7 +740,7 @@ export class BusArrival extends SingletonAction<BusSettings> {
 		// ═══════════════════════════════════════════════════════
 		if (allLines.length === 0) {
 			svg += `
-				<text x="72" y="64" font-family="Inter,Roboto,sans-serif" font-size="12" font-weight="800" fill="#1F2937" text-anchor="middle" letter-spacing="3">NO DATA</text>
+				<text x="72" y="64" font-family="Inter,Roboto,sans-serif" font-size="12" font-weight="800" fill="#9CA3AF" text-anchor="middle" letter-spacing="2">NO DATA</text>
 				<circle cx="72" cy="84" r="3" fill="none" stroke="#1F2937" stroke-width="1.5">
 					<animate attributeName="r" values="3;7;3" dur="2s" repeatCount="indefinite" />
 					<animate attributeName="opacity" values="0.8;0.1;0.8" dur="2s" repeatCount="indefinite" />
@@ -744,6 +757,11 @@ export class BusArrival extends SingletonAction<BusSettings> {
 		if (actionId && this.lastFetchTime.has(actionId)) {
 			fetchTime = this.lastFetchTime.get(actionId) || 0;
 		}
+
+		const quiet = actionId ? this.quiet.get(actionId) : undefined;
+		const isQuiet = quiet !== undefined && Date.now() < quiet.until + 90000; // Until the next poll tick
+		const isStale = !isQuiet && fetchTime > 0
+			&& (Date.now() - fetchTime >= 110000 || (actionId !== undefined && this.failures.has(actionId)));
 
 		const getSafeSize = (text: string, maxW: number, defaultSize: number, w: number = 0.6): number => {
 			const est = text.length * (defaultSize * w);
@@ -795,9 +813,9 @@ export class BusArrival extends SingletonAction<BusSettings> {
 				<rect x="8" y="${y + 2}" width="128" height="${panelHeight}" fill="#000" opacity="0.45" rx="10" />
 				<rect x="8" y="${y}" width="128" height="${panelHeight}" fill="url(#cardBg)" rx="10" stroke="#1B2332" stroke-width="0.5" stroke-opacity="0.5" />
 				<rect x="11" y="${y + 6}" width="3" height="${panelHeight - 12}" rx="1.5" fill="#6366F1" opacity="0.5" />
-				<text x="72" y="${mid - 10}" font-family="Inter,Roboto,sans-serif" font-size="8" font-weight="500" fill="#484F58" text-anchor="middle" letter-spacing="1.5">MADE BY</text>
+				<text x="72" y="${mid - 10}" font-family="Inter,Roboto,sans-serif" font-size="10" font-weight="500" fill="#9CA3AF" text-anchor="middle" letter-spacing="1">MADE BY</text>
 				<text x="72" y="${mid + 4}" font-family="Inter,Roboto,sans-serif" font-size="13" font-weight="900" fill="#F0F6FC" text-anchor="middle">miketsak.gr</text>
-				<text x="72" y="${mid + 18}" font-family="Inter,Roboto,sans-serif" font-size="8" font-weight="400" fill="#374151" text-anchor="middle">${ts}</text>
+				<text x="72" y="${mid + 18}" font-family="Inter,Roboto,sans-serif" font-size="10" font-weight="400" fill="#9CA3AF" text-anchor="middle">${ts}</text>
 			`;
 		};
 
@@ -840,14 +858,18 @@ export class BusArrival extends SingletonAction<BusSettings> {
 				const display = `${mins}`;
 				const sz = getSafeSize(display, 38, mins >= 100 ? 20 : (mins >= 10 ? 26 : 30), 0.65);
 
+				const numY = mid - 7;
+				const barColor = isStale ? '#6B7280' : accent;
+				if (!isStale) {
 				// Glow halo behind the number (accent-tinted)
-				s += `<circle cx="${etaX}" cy="${mid - 2}" r="16" fill="${accent}" opacity="0.06" />`;
+				s += `<circle cx="${etaX}" cy="${numY}" r="16" fill="${accent}" opacity="0.06" />`;
 				// Stroke glow
-				s += `<text x="${etaX}" y="${mid - 3}" dominant-baseline="middle" font-family="Inter,Roboto,sans-serif" font-size="${sz}" font-weight="900" fill="${accent}" opacity="0.15" text-anchor="middle" stroke="${accent}" stroke-width="4">${display}</text>`;
-				// Main number
-				s += `<text x="${etaX}" y="${mid - 3}" dominant-baseline="middle" font-family="Inter,Roboto,sans-serif" font-size="${sz}" font-weight="900" fill="#F0F6FC" text-anchor="middle">${display}</text>`;
+				s += `<text x="${etaX}" y="${numY}" dominant-baseline="middle" font-family="Inter,Roboto,sans-serif" font-size="${sz}" font-weight="900" fill="${accent}" opacity="0.15" text-anchor="middle" stroke="${accent}" stroke-width="4">${display}</text>`;
+				}
+				// Main number, dimmed when it can no longer be trusted
+				s += `<text x="${etaX}" y="${numY}" dominant-baseline="middle" font-family="Inter,Roboto,sans-serif" font-size="${sz}" font-weight="900" fill="${isStale ? '#7D8590' : '#F0F6FC'}" text-anchor="middle">${display}</text>`;
 				// "MIN" sublabel
-				s += `<text x="${etaX}" y="${mid + 12}" dominant-baseline="middle" font-family="Inter,Roboto,sans-serif" font-size="7" font-weight="700" fill="#484F58" text-anchor="middle" letter-spacing="1.5">MIN</text>`;
+				s += `<text x="${etaX}" y="${mid + 14}" dominant-baseline="middle" font-family="Inter,Roboto,sans-serif" font-size="11" font-weight="700" fill="#9CA3AF" text-anchor="middle">MIN</text>`;
 
 				// ▸ Proximity progress bar
 				const barY = y + panelHeight - 5;
@@ -858,10 +880,10 @@ export class BusArrival extends SingletonAction<BusSettings> {
 				// Track
 				s += `<rect x="${barX}" y="${barY}" width="${barMaxW}" height="2" rx="1" fill="#111827" />`;
 				// Fill
-				s += `<rect x="${barX}" y="${barY}" width="${barW}" height="2" rx="1" fill="${accent}" opacity="0.55" />`;
+				s += `<rect x="${barX}" y="${barY}" width="${barW}" height="2" rx="1" fill="${barColor}" opacity="0.55" />`;
 				// Bright tip
 				if (barW > 3) {
-					s += `<rect x="${barX + barW - 3}" y="${barY}" width="3" height="2" rx="1" fill="${accent}" />`;
+					s += `<rect x="${barX + barW - 3}" y="${barY}" width="3" height="2" rx="1" fill="${barColor}" />`;
 				}
 			} else {
 				// ──── SCHEDULED FALLBACK ────
@@ -869,8 +891,8 @@ export class BusArrival extends SingletonAction<BusSettings> {
 				const schedDisplay = line.scheduledTerminalDepartures[0] || "--:--";
 				const sz = getSafeSize(schedDisplay, 40, 16, 0.65);
 
-				s += `<text x="${etaX}" y="${mid - 5}" dominant-baseline="middle" font-family="Inter,Roboto,sans-serif" font-size="${sz}" font-weight="800" fill="#8B949E" text-anchor="middle">${schedDisplay}</text>`;
-				s += `<text x="${etaX}" y="${mid + 9}" dominant-baseline="middle" font-family="Inter,Roboto,sans-serif" font-size="7" font-weight="700" fill="#374151" text-anchor="middle" letter-spacing="2">SCHED</text>`;
+				s += `<text x="${etaX}" y="${mid - 5}" dominant-baseline="middle" font-family="Inter,Roboto,sans-serif" font-size="${sz}" font-weight="800" fill="#D1D5DB" text-anchor="middle">${schedDisplay}</text>`;
+				s += `<text x="${etaX}" y="${mid + 11}" dominant-baseline="middle" font-family="Inter,Roboto,sans-serif" font-size="10" font-weight="700" fill="#9CA3AF" text-anchor="middle">SCHED</text>`;
 			}
 
 			// ▸ Right column — upcoming scheduled departures
@@ -884,16 +906,16 @@ export class BusArrival extends SingletonAction<BusSettings> {
 			}
 
 			const rBoxX = 94, rBoxW = 38;
-			const rAnchor = rBoxX + rBoxW - 5;
+			const rAnchor = rBoxX + rBoxW / 2;
 
 			// Right column box (always drawn for visual consistency)
 			s += `<rect x="${rBoxX}" y="${y + 8}" width="${rBoxW}" height="${panelHeight - 16}" rx="5" fill="url(#schedBox)" stroke="#1B2332" stroke-width="0.5" stroke-opacity="0.3" />`;
 
 			if (t1 && t2) {
-				s += `<text x="${rAnchor}" y="${mid - 6}" dominant-baseline="middle" font-family="Inter,Roboto,sans-serif" font-size="9" font-weight="600" fill="#8B949E" text-anchor="end">${t1}</text>`;
-				s += `<text x="${rAnchor}" y="${mid + 7}" dominant-baseline="middle" font-family="Inter,Roboto,sans-serif" font-size="9" font-weight="400" fill="#484F58" text-anchor="end">${t2}</text>`;
+				s += `<text x="${rAnchor}" y="${mid - 8}" dominant-baseline="middle" font-family="Inter,Roboto,sans-serif" font-size="12" font-weight="600" fill="#D1D5DB" text-anchor="middle">${t1}</text>`;
+				s += `<text x="${rAnchor}" y="${mid + 9}" dominant-baseline="middle" font-family="Inter,Roboto,sans-serif" font-size="12" font-weight="500" fill="#9CA3AF" text-anchor="middle">${t2}</text>`;
 			} else if (t1) {
-				s += `<text x="${rAnchor}" y="${mid}" dominant-baseline="middle" font-family="Inter,Roboto,sans-serif" font-size="9" font-weight="600" fill="#8B949E" text-anchor="end">${t1}</text>`;
+				s += `<text x="${rAnchor}" y="${mid}" dominant-baseline="middle" font-family="Inter,Roboto,sans-serif" font-size="12" font-weight="600" fill="#D1D5DB" text-anchor="middle">${t1}</text>`;
 			} else {
 				// Empty — subtle dot
 				s += `<circle cx="${rBoxX + rBoxW / 2}" cy="${mid}" r="1.5" fill="#1F2937" />`;
@@ -905,25 +927,46 @@ export class BusArrival extends SingletonAction<BusSettings> {
 		// ═══════════════════════════════════════════════════════
 		// RENDER PAGES
 		// ═══════════════════════════════════════════════════════
-		for (let slot = 0; slot < 2; slot++) {
-			const type = getSlotType(page1, slot);
-			if (type === 'bus') svg += drawBlock(allLines[page1 * 2 + slot], slot);
-			else if (type === 'credits') svg += drawCreditsBlock(slot);
-		}
-		if (getSlotType(page1, 1) !== 'empty') {
-			svg += drawSeparator(71);
-		}
+		// Quiet hours: the first page becomes one large "next bus" view
+		const drawQuietPage = (next: string) => {
+			const first = allLines.find(l => l.scheduledTerminalDepartures[0] === next);
+			const second = allLines.find(l => l !== first);
+			const style = (l: BusData, fallback: string) => configs.get(l.lineId) ?? { color: fallback, text: l.lineId };
+			const text = (x: number, y: number, size: number, fill: string, anchor: string, value: string) =>
+				`<text x="${x}" y="${y}" font-family="Inter,Roboto,sans-serif" font-size="${size}" font-weight="800" fill="${fill}" text-anchor="${anchor}">${value}</text>`;
 
-		if (page1 !== page2) {
+			let s = '';
+			if (first) {
+				const { color, text: label } = style(first, c1);
+				s += text(14, 28, getSafeSize(label, 64, 20), color, 'start', label);
+				s += text(130, 28, 13, '#9CA3AF', 'end', 'NEXT');
+			} else {
+				s += text(72, 28, 13, '#9CA3AF', 'middle', 'NEXT BUS');
+			}
+			s += text(72, 78, 44, '#F0F6FC', 'middle', next);
+			if (second) {
+				const { color, text: label } = style(second, c2);
+				s += drawSeparator(94);
+				s += text(14, 119, getSafeSize(label, 60, 17), color, 'start', label);
+				s += text(130, 119, 17, '#D1D5DB', 'end', second.scheduledTerminalDepartures[0] || '--:--');
+			}
+			return s;
+		};
+
+		const drawPage = (pg: number) => {
+			if (isQuiet && pg === 0) return drawQuietPage(quiet.next);
+			let s = '';
 			for (let slot = 0; slot < 2; slot++) {
-				const type = getSlotType(page2, slot);
-				if (type === 'bus') svg += drawBlock(allLines[page2 * 2 + slot], slot + 2);
-				else if (type === 'credits') svg += drawCreditsBlock(slot + 2);
+				const type = getSlotType(pg, slot);
+				if (type === 'bus') s += drawBlock(allLines[pg * 2 + slot], slot);
+				else if (type === 'credits') s += drawCreditsBlock(slot);
 			}
-			if (getSlotType(page2, 1) !== 'empty') {
-				svg += drawSeparator(71 + 144);
-			}
-		}
+			if (getSlotType(pg, 1) !== 'empty') s += drawSeparator(71);
+			return s;
+		};
+
+		svg += drawPage(page1);
+		if (page1 !== page2) svg += `<g transform="translate(0, ${H})">${drawPage(page2)}</g>`;
 
 		svg += `</g>`; // end scroll group
 
@@ -931,19 +974,14 @@ export class BusArrival extends SingletonAction<BusSettings> {
 		// FIXED BOTTOM BAR — Status + Pagination (outside scroll)
 		// ═══════════════════════════════════════════════════════
 		if (fetchTime > 0) {
-			const quiet = actionId ? this.quiet.get(actionId) : undefined;
-			const isQuiet = quiet !== undefined && Date.now() < quiet.until + 90000; // Until the next poll tick
-			const isFresh = (Date.now() - fetchTime) < 110000 && !(actionId && this.failures.has(actionId));
-			const sColor = isQuiet ? '#8B949E' : isFresh ? '#3FB950' : '#D29922';
-			const sLabel = isQuiet ? 'NEXT' : isFresh ? 'LIVE' : 'STALE';
+			const isUpdating = actionId !== undefined && this.slowRefresh.has(actionId);
 			const d = new Date(fetchTime);
-			const ts = isQuiet ? quiet.next : `${d.getHours().toString().padStart(2, '0')}:${d.getMinutes().toString().padStart(2, '0')}:${d.getSeconds().toString().padStart(2, '0')}`;
+			const ts = `${d.getHours().toString().padStart(2, '0')}:${d.getMinutes().toString().padStart(2, '0')}`;
+			const color = isUpdating ? '#00AAFF' : isStale ? '#D29922' : isQuiet ? '#6B7280' : '#3FB950';
+			const label = isUpdating ? 'UPDATING' : isStale ? `STALE ${ts}` : '';
 
-			svg += `
-				<text x="8" y="139" font-family="Inter,Roboto,sans-serif" font-size="8" font-weight="600" fill="#374151" text-anchor="start">
-					<tspan fill="${sColor}">●</tspan> <tspan fill="${sColor}">${sLabel}</tspan> ${ts}
-				</text>
-			`;
+			svg += `<circle cx="12" cy="139" r="3" fill="${color}" />`;
+			if (label) svg += `<text x="19" y="142.5" font-family="Inter,Roboto,sans-serif" font-size="10" font-weight="700" fill="${color}" text-anchor="start">${label}</text>`;
 		}
 
 		// Pagination dots

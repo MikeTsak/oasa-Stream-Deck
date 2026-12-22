@@ -2,6 +2,7 @@ import streamDeck, { action, DidReceiveSettingsEvent, SingletonAction, WillAppea
 import * as fs from 'fs/promises';
 import * as os from 'os';
 import * as path from 'path';
+import { departureOrder, nextDepartures, parseTrips, quietUntil, type Trip } from "../schedule";
 
 type BusSettings = {
 	stopCode?: string;
@@ -56,6 +57,14 @@ export class BusArrival extends SingletonAction<BusSettings> {
 	private loadingAnimationInterval: Map<string, NodeJS.Timeout> = new Map();
 	private loadingDelayTimeout: Map<string, NodeJS.Timeout> = new Map();
 	private stopRoutesCache: Map<string, { timestamp: number; routes: Map<string, RouteInfo>; lines: StopLineInfo[] }> = new Map();
+	private scheduleCache: Map<string, { timestamp: number; day: string; trips: Promise<Trip[]> }> = new Map();
+	/** Set while no bus is due for a long time; background polling pauses until then. */
+	private quiet: Map<string, { until: number; next: string }> = new Map();
+	/** Latest fetch per action, so a slow response for a previous stop can't overwrite a newer one. */
+	private latestFetch: Map<string, number> = new Map();
+	private fetchCounter = 0;
+	/** Consecutive failed fetches per action. */
+	private failures: Map<string, number> = new Map();
 
 	private getActiveStopCode(settings: BusSettings, index: number): string | undefined {
 		const stops = [settings.stopCode, settings.stopCode2, settings.stopCode3, settings.stopCode4, settings.stopCode5];
@@ -70,8 +79,8 @@ export class BusArrival extends SingletonAction<BusSettings> {
 		}
 		this.currentPage.set(ev.action.id, 0);
 		this.activeStopIndex.set(ev.action.id, 0);
-		await this.fetchAndUpdate(ev.action, settings, true);
 		this.startPolling(ev.action.id, ev.action, settings);
+		await this.fetchAndUpdate(ev.action, settings, true);
 	}
 
 	override onWillDisappear(ev: WillDisappearEvent<BusSettings>): void | Promise<void> {
@@ -83,6 +92,9 @@ export class BusArrival extends SingletonAction<BusSettings> {
 		this.lastFetchTime.delete(ev.action.id);
 		this.activeStopIndex.delete(ev.action.id);
 		this.lastTapTime.delete(ev.action.id);
+		this.quiet.delete(ev.action.id);
+		this.latestFetch.delete(ev.action.id);
+		this.failures.delete(ev.action.id);
 		const holdInterval = this.holdAnimationInterval.get(ev.action.id);
 		if (holdInterval) {
 			clearInterval(holdInterval);
@@ -101,9 +113,10 @@ export class BusArrival extends SingletonAction<BusSettings> {
 	override async onDidReceiveSettings(ev: DidReceiveSettingsEvent<BusSettings>): Promise<void> {
 		this.stopPolling(ev.action.id);
 		const settings = ev.payload.settings;
+		this.lastData.delete(ev.action.id); // May be for another stop or filter
 		if (settings.stopCode) {
-			await this.fetchAndUpdate(ev.action, settings, true);
 			this.startPolling(ev.action.id, ev.action, settings);
+			await this.fetchAndUpdate(ev.action, settings, true);
 		} else {
 			if (ev.action.isKey()) {
 				await ev.action.setTitle("Set\nStop");
@@ -145,6 +158,7 @@ export class BusArrival extends SingletonAction<BusSettings> {
 			
 			if (nextIndex !== currentIndex && stops[nextIndex] && stops[nextIndex]!.trim() !== "") {
 				this.activeStopIndex.set(ev.action.id, nextIndex);
+				this.lastData.delete(ev.action.id); // Belongs to the previous stop
 				this.currentPage.set(ev.action.id, 0);
 				
 				if (ev.action.isKey()) {
@@ -152,9 +166,8 @@ export class BusArrival extends SingletonAction<BusSettings> {
 					await ev.action.setTitle(`Stop\n${nextIndex + 1}`);
 				}
 				
-				this.stopPolling(ev.action.id);
-				await this.fetchAndUpdate(ev.action, settings, true);
 				this.startPolling(ev.action.id, ev.action, settings);
+				await this.fetchAndUpdate(ev.action, settings, true);
 				return;
 			}
 		}
@@ -178,9 +191,8 @@ export class BusArrival extends SingletonAction<BusSettings> {
 					setTimeout(() => ev.action.setTitle(""), 2000);
 				}
 				
-				this.stopPolling(ev.action.id);
-				await this.fetchAndUpdate(ev.action, settings, true);
 				this.startPolling(ev.action.id, ev.action, settings);
+				await this.fetchAndUpdate(ev.action, settings, true);
 				return;
 			}
 			
@@ -280,7 +292,10 @@ export class BusArrival extends SingletonAction<BusSettings> {
 	}
 
 	private startPolling(actionId: string, actionObj: KeyAction<BusSettings> | DialAction<BusSettings>, settings: BusSettings) {
+		this.stopPolling(actionId);
+		// The interval keeps ticking during quiet hours instead of using one long timer, so it survives PC sleep
 		const interval = setInterval(() => {
+			if (Date.now() < (this.quiet.get(actionId)?.until ?? 0)) return;
 			this.fetchAndUpdate(actionObj, settings, false);
 		}, 90000); // 90-second (1:30 min) polling
 		this.intervals.set(actionId, interval);
@@ -326,6 +341,11 @@ export class BusArrival extends SingletonAction<BusSettings> {
 	}
 
 	private async fetchAndUpdate(actionObj: KeyAction<BusSettings> | DialAction<BusSettings>, settings: BusSettings, isExplicit: boolean = false) {
+		const fetchId = ++this.fetchCounter;
+		this.latestFetch.set(actionObj.id, fetchId);
+		this.quiet.delete(actionObj.id);
+		let quiet: { until: number; next: string } | null = null;
+
 		const existingData = this.lastData.get(actionObj.id);
 		const hasData = existingData !== undefined && existingData.length > 0;
 
@@ -386,9 +406,9 @@ export class BusArrival extends SingletonAction<BusSettings> {
 						console.error(`API Error: HTTP ${res.status} for stop ${currentStopCode}. Body: ${errText}`);
 					} else {
 						const rawArrivalsText = await res.text();
-						let rawArrivals = null;
+						let rawArrivals: any = undefined;
 						try {
-							rawArrivals = JSON.parse(rawArrivalsText);
+							rawArrivals = JSON.parse(rawArrivalsText); // null when no buses are due
 						} catch (e) {
 							// Non-JSON or empty response
 						}
@@ -405,13 +425,13 @@ export class BusArrival extends SingletonAction<BusSettings> {
 							if (processedLineIds.has(lineId)) continue;
 							processedLineIds.add(lineId);
 
-							const liveEta = (arr.btime2 && arr.btime2.trim() !== "") ? arr.btime2.trim() : null;
+							const liveEta = String(arr.btime2 ?? "").trim() || null; // The API sends numbers or strings
 							const dest = routeInfo?.routeDescr ? ("ΠΡΟΣ " + routeInfo.routeDescr) : ("ΠΡΟΣ " + (arr.dest_nme || "ΤΕΡΜΑ"));
 							const lineCode = routeInfo?.lineCode || "";
 
 							let terminalDepartures: string[] = [];
 							if (lineCode) {
-								terminalDepartures = await this.fetchSchedules(lineCode);
+								terminalDepartures = await this.getNextDepartures(lineCode);
 							}
 
 							data.push({
@@ -423,6 +443,8 @@ export class BusArrival extends SingletonAction<BusSettings> {
 							});
 						}
 
+						const hasLiveBus = data.length > 0;
+
 						// If user filtered lines or if we have stop lines without live arrivals, add them as scheduled fallback
 						const linesToAdd = filters.length > 0
 							? stopLines.filter(l => filters.includes(l.lineId) && !processedLineIds.has(l.lineId))
@@ -432,7 +454,7 @@ export class BusArrival extends SingletonAction<BusSettings> {
 							processedLineIds.add(sl.lineId);
 							let terminalDepartures: string[] = [];
 							if (sl.lineCode) {
-								terminalDepartures = await this.fetchSchedules(sl.lineCode);
+								terminalDepartures = await this.getNextDepartures(sl.lineCode);
 							}
 							data.push({
 								lineId: sl.lineId,
@@ -444,6 +466,7 @@ export class BusArrival extends SingletonAction<BusSettings> {
 						}
 
 						// Sort data: Live first, then Scheduled, then by time
+						const now = new Date();
 						data.sort((a, b) => {
 							const aIsLive = a.etaMinutes !== null;
 							const bIsLive = b.etaMinutes !== null;
@@ -454,11 +477,16 @@ export class BusArrival extends SingletonAction<BusSettings> {
 							if (aIsLive && bIsLive) {
 								return parseInt(a.etaMinutes!) - parseInt(b.etaMinutes!);
 							} else {
-								const aDep = a.scheduledTerminalDepartures[0] || "23:59";
-								const bDep = b.scheduledTerminalDepartures[0] || "23:59";
-								return aDep.localeCompare(bDep);
+								const aDep = departureOrder(a.scheduledTerminalDepartures[0], now);
+								const bDep = departureOrder(b.scheduledTerminalDepartures[0], now);
+								return aDep === bDep ? 0 : aDep - bDep;
 							}
 						});
+
+						// Only pause polling on a valid "no buses" answer
+						if (!hasLiveBus && (rawArrivals === null || Array.isArray(rawArrivals))) {
+							quiet = await this.findQuietPeriod(routesMap, filters);
+						}
 					}
 				}
 			} catch (err: any) {
@@ -473,10 +501,25 @@ export class BusArrival extends SingletonAction<BusSettings> {
 			}
 		}
 		
-		this.lastData.set(actionObj.id, data);
-		if (!hasError && data.length > 0) {
-			this.lastFetchTime.set(actionObj.id, Date.now());
+		// Superseded by a newer fetch, or the key is gone
+		if (this.latestFetch.get(actionObj.id) !== fetchId) return;
+
+		if (quiet) {
+			this.quiet.set(actionObj.id, quiet);
+			streamDeck.logger.info(`No buses until ${quiet.next}, polling paused until ${new Date(quiet.until).toLocaleTimeString()}`);
 		}
+		if (hasError) {
+			const failures = (this.failures.get(actionObj.id) || 0) + 1;
+			this.failures.set(actionObj.id, failures);
+			// Ride out a couple of failures on the last good data (marked STALE) before showing an error
+			const previous = this.lastData.get(actionObj.id) || [];
+			hasError = failures >= 3 || previous.length === 0;
+			data = hasError ? [] : previous;
+		} else {
+			this.failures.delete(actionObj.id);
+			if (data.length > 0) this.lastFetchTime.set(actionObj.id, Date.now());
+		}
+		this.lastData.set(actionObj.id, data);
 		const page = this.currentPage.get(actionObj.id) || 0;
 		
 		if (actionObj.isKey()) {
@@ -536,37 +579,49 @@ export class BusArrival extends SingletonAction<BusSettings> {
 		}
 
 		const result = { timestamp: Date.now(), routes, lines };
-		this.stopRoutesCache.set(stopCode, result);
+		if (lines.length > 0) this.stopRoutesCache.set(stopCode, result); // Don't cache failures
 		return { routes, lines };
 	}
 
-	private async fetchSchedules(lineCode: string): Promise<string[]> {
-		try {
-			const res = await fetch(`https://telematics.oasa.gr/api/?act=getDailySchedule&line_code=${lineCode}`, { signal: AbortSignal.timeout(25000) });
-			const sData = await res.json() as any;
-			const deps = [...(sData?.come || []), ...(sData?.go || [])];
-			const now = new Date();
-			const curMins = now.getHours() * 60 + now.getMinutes();
+	/** Daily timetable for a line, cached for an hour and shared by all keys. Rejects if it can't be fetched. */
+	private getTrips(lineCode: string): Promise<Trip[]> {
+		const day = new Date().toDateString();
+		const cached = this.scheduleCache.get(lineCode);
+		if (cached && cached.day === day && Date.now() - cached.timestamp < 60 * 60 * 1000) return cached.trips;
 
-			const times: { time: string; mins: number }[] = [];
-			for (const item of deps) {
-				const startStr = item.sde_start1 || item.sde_start2;
-				if (startStr) {
-					const timePart = startStr.split(' ')[1]?.slice(0, 5);
-					if (timePart) {
-						const [h, m] = timePart.split(':').map(Number);
-						if ((h * 60 + m) > curMins) {
-							times.push({ time: timePart, mins: h * 60 + m });
-						}
-					}
-				}
-			}
-			times.sort((a, b) => a.mins - b.mins);
-			return [...new Set(times.map(t => t.time))].slice(0, 2);
+		const trips = (async () => {
+			const res = await fetch(`https://telematics.oasa.gr/api/?act=getDailySchedule&line_code=${lineCode}`, { signal: AbortSignal.timeout(25000) });
+			if (!res.ok) throw new Error(`HTTP ${res.status}`);
+			return parseTrips(await res.json());
+		})();
+		const entry = { timestamp: Date.now(), day, trips };
+		this.scheduleCache.set(lineCode, entry);
+		trips.catch(() => {
+			// Don't cache failures
+			if (this.scheduleCache.get(lineCode) === entry) this.scheduleCache.delete(lineCode);
+		});
+		return trips;
+	}
+
+	private async getNextDepartures(lineCode: string): Promise<string[]> {
+		try {
+			return nextDepartures(await this.getTrips(lineCode), new Date());
 		} catch (e) {
 			streamDeck.logger.warn("Failed to fetch schedules:", e);
 			console.warn("Failed to fetch schedules:", e);
 			return [];
+		}
+	}
+
+	/** Checks every line at the stop, including ones not displayed. Any missing timetable means keep polling. */
+	private async findQuietPeriod(routes: Map<string, RouteInfo>, filters: string[]) {
+		const relevant = [...routes.values()].filter(r => filters.length === 0 || filters.includes(r.lineId));
+		const lineCodes = [...new Set(relevant.map(r => r.lineCode))];
+		try {
+			const trips = await Promise.all(lineCodes.map(c => this.getTrips(c)));
+			return quietUntil(trips.flat(), new Date());
+		} catch {
+			return null;
 		}
 	}
 
@@ -876,11 +931,13 @@ export class BusArrival extends SingletonAction<BusSettings> {
 		// FIXED BOTTOM BAR — Status + Pagination (outside scroll)
 		// ═══════════════════════════════════════════════════════
 		if (fetchTime > 0) {
-			const isFresh = (Date.now() - fetchTime) < 110000;
-			const sColor = isFresh ? '#3FB950' : '#D29922';
-			const sLabel = isFresh ? 'LIVE' : 'STALE';
+			const quiet = actionId ? this.quiet.get(actionId) : undefined;
+			const isQuiet = quiet !== undefined && Date.now() < quiet.until + 90000; // Until the next poll tick
+			const isFresh = (Date.now() - fetchTime) < 110000 && !(actionId && this.failures.has(actionId));
+			const sColor = isQuiet ? '#8B949E' : isFresh ? '#3FB950' : '#D29922';
+			const sLabel = isQuiet ? 'NEXT' : isFresh ? 'LIVE' : 'STALE';
 			const d = new Date(fetchTime);
-			const ts = `${d.getHours().toString().padStart(2, '0')}:${d.getMinutes().toString().padStart(2, '0')}:${d.getSeconds().toString().padStart(2, '0')}`;
+			const ts = isQuiet ? quiet.next : `${d.getHours().toString().padStart(2, '0')}:${d.getMinutes().toString().padStart(2, '0')}:${d.getSeconds().toString().padStart(2, '0')}`;
 
 			svg += `
 				<text x="8" y="139" font-family="Inter,Roboto,sans-serif" font-size="8" font-weight="600" fill="#374151" text-anchor="start">
